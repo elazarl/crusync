@@ -369,8 +369,50 @@ fn run() -> Result<i32, String> {
     Ok(if failed > 0 { 1 } else { 0 })
 }
 
+const CLAUDE_MD_HEADING: &str = "## Pushing and merge requests (crusync)";
+
+const CLAUDE_MD_TEXT: &str = "Never run `git push`, and never create or update merge requests with glab or the API.
+Commit your work, then run `crusync`. It rebases the branch onto its remote, pushes, creates the
+MR if there is none, waits for every pipeline on the pushed commit, and prints failed jobs with
+their log tails and every open MR thread, bot comments included.
+- Exit 0: pipelines passed. Still read and address every open thread it printed.
+- Exit 1: a pipeline failed. Fix it, commit, run `crusync` again.
+- Exit 2: it stopped (uncommitted changes, rebase conflict, missing token). Read the message;
+  on a conflict, resolve it with the user rather than force-pushing.
+Do not report the work as done until `crusync` exits 0 and no open thread is left unanswered.
+";
+
+fn install_claude_md(path: Option<String>) -> Result<i32, String> {
+    let path = match path {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(git(&["rev-parse", "--show-toplevel"])?).join("CLAUDE.md"),
+    };
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    if existing.contains(CLAUDE_MD_HEADING) {
+        println!("{} already has the crusync instructions", path.display());
+        return Ok(0);
+    }
+    let sep = if existing.is_empty() { "" } else if existing.ends_with("\n\n") { "" } else if existing.ends_with('\n') { "\n" } else { "\n\n" };
+    fs::write(&path, format!("{existing}{sep}{CLAUDE_MD_HEADING}\n\n{CLAUDE_MD_TEXT}")).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("Added crusync instructions to {}", path.display());
+    Ok(0)
+}
+
+const USAGE: &str = "usage: crusync                    sync branch, ensure MR, wait for pipelines
+       crusync --claude-md [PATH]   add 'never push, use crusync' to CLAUDE.md (default: repo root)";
+
 fn main() {
-    match run() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        None => run(),
+        Some("--claude-md") if args.len() <= 2 => install_claude_md(args.get(1).cloned()),
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        _ => Err(USAGE.to_string()),
+    };
+    match result {
         Ok(code) => exit(code),
         Err(e) => {
             eprintln!("crusync: {e}");
