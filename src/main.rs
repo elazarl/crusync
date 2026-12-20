@@ -21,29 +21,37 @@ fn glab_configs() -> Vec<PathBuf> {
     dirs.into_iter().map(|d| d.join("config.yml")).collect()
 }
 
-fn glab_host(host: &str) -> (String, Option<String>) {
+fn parse_glab(text: &str, host: &str) -> Result<Option<(String, Option<String>)>, String> {
+    let text = text.replace(": !!null ", ": ");
+    let cfg: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| e.to_string())?;
+    let h = &cfg["hosts"][host];
+    if !h.is_mapping() {
+        return Ok(None);
+    }
+    let get = |k: &str| h[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let api = format!(
+        "{}://{}/api/v4",
+        get("api_protocol").unwrap_or("https".into()),
+        get("api_host").unwrap_or(host.into())
+    );
+    Ok(Some((api, get("token"))))
+}
+
+fn glab_host(host: &str) -> Result<(String, Option<String>), String> {
     for path in glab_configs() {
         let Ok(text) = fs::read_to_string(&path) else { continue };
-        let Ok(cfg) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { continue };
-        let h = &cfg["hosts"][host];
-        if h.is_mapping() {
-            let get = |k: &str| h[k].as_str().filter(|s| !s.is_empty()).map(String::from);
-            let api = format!(
-                "{}://{}/api/v4",
-                get("api_protocol").unwrap_or("https".into()),
-                get("api_host").unwrap_or(host.into())
-            );
-            return (api, get("token"));
+        if let Some(found) = parse_glab(&text, host).map_err(|e| format!("{}: {e}", path.display()))? {
+            return Ok(found);
         }
     }
-    (format!("https://{host}/api/v4"), None)
+    Ok((format!("https://{host}/api/v4"), None))
 }
 
 fn token_for(host: &str) -> Result<String, String> {
     if let Some(t) = env::var("GITLAB_TOKEN").ok().filter(|t| !t.is_empty()) {
         return Ok(t);
     }
-    if let Some(t) = glab_host(host).1 {
+    if let Some(t) = glab_host(host)?.1 {
         return Ok(t);
     }
     if !std::io::stdin().is_terminal() {
@@ -79,18 +87,23 @@ impl Gitlab {
                 Ok(r) => return Ok(r),
                 Err(ureq::Error::Status(401, _)) if !refreshed => {
                     refreshed = true;
-                    match glab_host(&self.host).1 {
+                    match glab_host(&self.host).ok().and_then(|h| h.1) {
                         Some(t) if t != self.token => self.token = t,
                         _ => return Err(format!("{method} {url}: 401 token rejected or expired; run any glab command (e.g. `glab api user`) to refresh it, or set GITLAB_TOKEN")),
                     }
                 }
+                Err(ureq::Error::Status(code, _)) if method == "GET" && (code == 429 || code >= 500) && attempt < 5 => {
+                    attempt += 1;
+                    eprintln!("retrying after HTTP {code}");
+                    thread::sleep(Duration::from_secs(10 * attempt));
+                }
                 Err(ureq::Error::Status(code, r)) => {
                     return Err(format!("{method} {url}: {code} {}", r.into_string().unwrap_or_default()));
                 }
-                Err(e) if attempt < 3 => {
+                Err(e) if method == "GET" && attempt < 5 => {
                     attempt += 1;
                     eprintln!("retrying after: {e}");
-                    thread::sleep(Duration::from_secs(5 * attempt));
+                    thread::sleep(Duration::from_secs(10 * attempt));
                 }
                 Err(e) => return Err(format!("{method} {url}: {e}")),
             }
@@ -132,7 +145,6 @@ fn ensure_mr(gl: &mut Gitlab, branch: &str, default: &str) -> Result<Value, Stri
         "target_branch": default,
         "title": title,
         "description": description,
-        "remove_source_branch": true,
     });
     let mr: Value = gl.call("POST", "/merge_requests", &[], Some(&body))?.into_json().map_err(|e| e.to_string())?;
     println!("Created MR !{} {}", mr["iid"], mr["web_url"].as_str().unwrap_or(""));
@@ -217,6 +229,18 @@ fn pipelines_for(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, St
     if mr["sha"] == sha && head.is_object() && !pipelines.iter().any(|p| p["id"] == head["id"]) {
         pipelines.push(head.clone());
     }
+    let mut i = 0;
+    while i < pipelines.len() {
+        if pipelines[i]["project_id"].to_string() == gl.project {
+            for bridge in gl.get_all(&format!("/pipelines/{}/bridges", pipelines[i]["id"]), &[])? {
+                let child = &bridge["downstream_pipeline"];
+                if child.is_object() && !pipelines.iter().any(|p| p["id"] == child["id"]) {
+                    pipelines.push(child.clone());
+                }
+            }
+        }
+        i += 1;
+    }
     Ok(pipelines)
 }
 
@@ -255,6 +279,9 @@ fn report_pipeline(gl: &mut Gitlab, p: &Value) -> Result<(), String> {
         p["status"].as_str().unwrap_or("?").to_uppercase(),
         p["web_url"].as_str().unwrap_or("")
     );
+    if p["project_id"].to_string() != gl.project {
+        return Ok(());
+    }
     for job in gl.get_all(&format!("/pipelines/{id}/jobs"), &[("scope[]", "failed")])? {
         let allowed = if job["allow_failure"] == true { " (allowed to fail)" } else { "" };
         println!(
@@ -268,17 +295,6 @@ fn report_pipeline(gl: &mut Gitlab, p: &Value) -> Result<(), String> {
         let lines: Vec<&str> = trace.lines().collect();
         for line in &lines[lines.len().saturating_sub(40)..] {
             println!("    {line}");
-        }
-    }
-    for bridge in gl.get_all(&format!("/pipelines/{id}/bridges"), &[])? {
-        let child = &bridge["downstream_pipeline"];
-        if child.is_object() && child["status"] != "success" {
-            println!(
-                "--- downstream {} {} {}",
-                bridge["name"].as_str().unwrap_or("?"),
-                child["status"].as_str().unwrap_or("?"),
-                child["web_url"].as_str().unwrap_or("")
-            );
         }
     }
     Ok(())
@@ -314,8 +330,9 @@ fn run() -> Result<i32, String> {
     let url = git(&["remote", "get-url", REMOTE])?;
     let (host, project) = parse_remote(&url).ok_or(format!("cannot parse remote url {url}"))?;
     let token = token_for(&host)?;
-    let mut gl = Gitlab { api: glab_host(&host).0, host, token, project };
+    let mut gl = Gitlab { api: glab_host(&host)?.0, host, token, project };
     let project = gl.get("", &[])?;
+    gl.project = project["id"].to_string();
     let default = project["default_branch"].as_str().unwrap_or("main").to_string();
     if branch == default {
         return Err(format!("{branch} is the default branch; switch to a feature branch"));
@@ -350,7 +367,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_remote, strip_ansi};
+    use super::{parse_glab, parse_remote, strip_ansi};
+
+    #[test]
+    fn glab_config() {
+        let cfg = "host: gitlab.com\nhosts:\n    gitlab.com:\n        api_protocol: https\n        api_host: gitlab.com\n        token: !!null abc\n        proxy:\n";
+        let (api, token) = parse_glab(cfg, "gitlab.com").unwrap().unwrap();
+        assert_eq!(api, "https://gitlab.com/api/v4");
+        assert_eq!(token.as_deref(), Some("abc"));
+        assert!(parse_glab(cfg, "other.host").unwrap().is_none());
+    }
 
     #[test]
     fn ansi() {
