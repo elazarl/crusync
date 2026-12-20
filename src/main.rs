@@ -189,6 +189,126 @@ fn sync(branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn finished(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "canceled" | "skipped" | "manual")
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.lines().map(|l| l.rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+fn pipelines_for(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, String> {
+    let mut pipelines = gl.get_all("/pipelines", &[("sha", sha)])?;
+    let mr = gl.get(&format!("/merge_requests/{iid}"), &[])?;
+    let head = &mr["head_pipeline"];
+    if mr["sha"] == sha && head.is_object() && !pipelines.iter().any(|p| p["id"] == head["id"]) {
+        pipelines.push(head.clone());
+    }
+    Ok(pipelines)
+}
+
+fn wait_pipelines(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, String> {
+    let grace = 24;
+    let mut polls = 0;
+    let mut last = String::new();
+    loop {
+        let pipelines = pipelines_for(gl, iid, sha)?;
+        let summary = pipelines
+            .iter()
+            .map(|p| format!("#{} {}", p["id"], p["status"].as_str().unwrap_or("?")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if summary != last {
+            println!("Pipelines for {}: {}", &sha[..8], if summary.is_empty() { "none yet" } else { &summary });
+            last = summary;
+        }
+        if pipelines.is_empty() && polls >= grace {
+            println!("No pipeline appeared for {sha} after {}s", grace * 5);
+            return Ok(pipelines);
+        }
+        if !pipelines.is_empty() && pipelines.iter().all(|p| finished(p["status"].as_str().unwrap_or(""))) {
+            return Ok(pipelines);
+        }
+        polls += 1;
+        thread::sleep(Duration::from_secs(if pipelines.is_empty() { 5 } else { 15 }));
+    }
+}
+
+fn report_pipeline(gl: &mut Gitlab, p: &Value) -> Result<(), String> {
+    let id = p["id"].to_string();
+    println!(
+        "\n=== Pipeline #{id} [{}] {} {}",
+        p["ref"].as_str().unwrap_or(""),
+        p["status"].as_str().unwrap_or("?").to_uppercase(),
+        p["web_url"].as_str().unwrap_or("")
+    );
+    for job in gl.get_all(&format!("/pipelines/{id}/jobs"), &[("scope[]", "failed")])? {
+        let allowed = if job["allow_failure"] == true { " (allowed to fail)" } else { "" };
+        println!(
+            "--- FAILED job {} [stage {}]{allowed} {}",
+            job["name"].as_str().unwrap_or("?"),
+            job["stage"].as_str().unwrap_or("?"),
+            job["web_url"].as_str().unwrap_or("")
+        );
+        let trace = gl.call("GET", &format!("/jobs/{}/trace", job["id"]), &[], None)?.into_string().unwrap_or_default();
+        let trace = strip_ansi(&trace);
+        let lines: Vec<&str> = trace.lines().collect();
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            println!("    {line}");
+        }
+    }
+    for bridge in gl.get_all(&format!("/pipelines/{id}/bridges"), &[])? {
+        let child = &bridge["downstream_pipeline"];
+        if child.is_object() && child["status"] != "success" {
+            println!(
+                "--- downstream {} {} {}",
+                bridge["name"].as_str().unwrap_or("?"),
+                child["status"].as_str().unwrap_or("?"),
+                child["web_url"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn report_discussions(gl: &mut Gitlab, iid: &str) -> Result<usize, String> {
+    let mut open = 0;
+    for d in gl.get_all(&format!("/merge_requests/{iid}/discussions"), &[])? {
+        let notes: Vec<&Value> = d["notes"].as_array().map(|n| n.iter().filter(|n| n["system"] != true).collect()).unwrap_or_default();
+        let Some(first) = notes.first() else { continue };
+        let resolvable = notes.iter().any(|n| n["resolvable"] == true);
+        if resolvable && notes.iter().filter(|n| n["resolvable"] == true).all(|n| n["resolved"] == true) {
+            continue;
+        }
+        open += 1;
+        let pos = &first["position"];
+        let loc = match (pos["new_path"].as_str(), pos["new_line"].as_i64()) {
+            (Some(path), Some(line)) => format!(" {path}:{line}"),
+            (Some(path), None) => format!(" {path}"),
+            _ => String::new(),
+        };
+        println!("\n=== {} thread{loc}", if resolvable { "Unresolved" } else { "Comment" });
+        for n in notes {
+            println!("--- @{} {}", n["author"]["username"].as_str().unwrap_or("?"), n["created_at"].as_str().unwrap_or(""));
+            println!("{}", n["body"].as_str().unwrap_or(""));
+        }
+    }
+    Ok(open)
+}
+
 fn run() -> Result<i32, String> {
     let branch = git(&["symbolic-ref", "--short", "HEAD"]).map_err(|_| "not on a branch (detached HEAD)")?;
     let url = git(&["remote", "get-url", REMOTE])?;
@@ -201,8 +321,21 @@ fn run() -> Result<i32, String> {
         return Err(format!("{branch} is the default branch; switch to a feature branch"));
     }
     sync(&branch)?;
-    let _mr = ensure_mr(&mut gl, &branch, &default)?;
-    Ok(0)
+    let mr = ensure_mr(&mut gl, &branch, &default)?;
+    let iid = mr["iid"].to_string();
+    let sha = git(&["rev-parse", "HEAD"])?;
+    let pipelines = wait_pipelines(&mut gl, &iid, &sha)?;
+    for p in &pipelines {
+        report_pipeline(&mut gl, p)?;
+    }
+    let threads = report_discussions(&mut gl, &iid)?;
+    let failed = pipelines.iter().filter(|p| matches!(p["status"].as_str(), Some("failed" | "canceled"))).count();
+    println!(
+        "\nRESULT: {} pipeline(s), {failed} failed/canceled, {threads} open MR thread(s) {}",
+        pipelines.len(),
+        mr["web_url"].as_str().unwrap_or("")
+    );
+    Ok(if failed > 0 { 1 } else { 0 })
 }
 
 fn main() {
@@ -217,7 +350,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_remote;
+    use super::{parse_remote, strip_ansi};
+
+    #[test]
+    fn ansi() {
+        assert_eq!(strip_ansi("\x1b[0Ksection_start:1:x\r\x1b[0K\x1b[32;1mok\x1b[0;m\nb"), "ok\nb");
+    }
 
     #[test]
     fn remotes() {
