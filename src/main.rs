@@ -375,8 +375,9 @@ const CLAUDE_MD_TEXT: &str = "Never run `git push`, and never create or update m
 Commit your work, then run `crusync`. It rebases the branch onto its remote, pushes, creates the
 MR if there is none, waits for every pipeline on the pushed commit, and prints failed jobs with
 their log tails and every open MR thread, bot comments included.
-- Exit 0: pipelines passed. Still read and address every open thread it printed.
-- Exit 1: a pipeline failed. Fix it, commit, run `crusync` again.
+- Exit 0: no failed or canceled pipelines detected. Check for missing, manual or skipped
+  pipelines before claiming CI passed. Read and address every open thread it printed.
+- Exit 1: a pipeline failed or was canceled. Investigate, fix as needed and run `crusync` again.
 - Exit 2: it stopped (uncommitted changes, rebase conflict, missing token). Read the message;
   on a conflict, resolve it with the user rather than force-pushing.
 Do not report the work as done until `crusync` exits 0 and no open thread is left unanswered.
@@ -387,7 +388,11 @@ fn install_claude_md(path: Option<String>) -> Result<i32, String> {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(git(&["rev-parse", "--show-toplevel"])?).join("CLAUDE.md"),
     };
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     if existing.contains(CLAUDE_MD_HEADING) {
         println!("{} already has the crusync instructions", path.display());
         return Ok(0);
