@@ -39,8 +39,12 @@ fn parse_glab(text: &str, host: &str) -> Result<Option<(String, Option<String>)>
 
 fn glab_host(host: &str) -> Result<(String, Option<String>), String> {
     for path in glab_configs() {
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        if let Some(found) = parse_glab(&text, host).map_err(|e| format!("{}: {e}", path.display()))? {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(found) =
+            parse_glab(&text, host).map_err(|e| format!("{}: {e}", path.display()))?
+        {
             return Ok(found);
         }
     }
@@ -84,12 +88,24 @@ struct Gitlab {
 }
 
 impl Gitlab {
-    fn call(&mut self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<ureq::Response, String> {
-        let url = format!("{}/projects/{}{}", self.api, self.project.replace('/', "%2F"), path);
+    fn call(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<ureq::Response, String> {
+        let url = format!(
+            "{}/projects/{}{}",
+            self.api,
+            self.project.replace('/', "%2F"),
+            path
+        );
         let mut refreshed = false;
         let mut attempt = 0;
         loop {
-            let mut req = ureq::request(method, &url).set("Authorization", &format!("Bearer {}", self.token));
+            let mut req =
+                ureq::request(method, &url).set("Authorization", &format!("Bearer {}", self.token));
             for (k, v) in query {
                 req = req.query(k, v);
             }
@@ -103,16 +119,25 @@ impl Gitlab {
                     refreshed = true;
                     match glab_host(&self.host).ok().and_then(|h| h.1) {
                         Some(t) if t != self.token => self.token = t,
-                        _ => return Err(format!("{method} {url}: 401 token rejected or expired; run any glab command (e.g. `glab api user`) to refresh it, or set GITLAB_TOKEN")),
+                        _ => {
+                            return Err(format!(
+                                "{method} {url}: 401 token rejected or expired; run any glab command (e.g. `glab api user`) to refresh it, or set GITLAB_TOKEN"
+                            ));
+                        }
                     }
                 }
-                Err(ureq::Error::Status(code, _)) if method == "GET" && (code == 429 || code >= 500) && attempt < 5 => {
+                Err(ureq::Error::Status(code, _))
+                    if method == "GET" && (code == 429 || code >= 500) && attempt < 5 =>
+                {
                     attempt += 1;
                     eprintln!("retrying after HTTP {code}");
                     thread::sleep(Duration::from_secs(10 * attempt));
                 }
                 Err(ureq::Error::Status(code, r)) => {
-                    return Err(format!("{method} {url}: {code} {}", r.into_string().unwrap_or_default()));
+                    return Err(format!(
+                        "{method} {url}: {code} {}",
+                        r.into_string().unwrap_or_default()
+                    ));
                 }
                 Err(e) if method == "GET" && attempt < 5 => {
                     attempt += 1;
@@ -125,7 +150,9 @@ impl Gitlab {
     }
 
     fn get(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
-        self.call("GET", path, query, None)?.into_json().map_err(|e| e.to_string())
+        self.call("GET", path, query, None)?
+            .into_json()
+            .map_err(|e| e.to_string())
     }
 
     fn get_all(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>, String> {
@@ -147,7 +174,10 @@ impl Gitlab {
 }
 
 fn ensure_mr(gl: &mut Gitlab, branch: &str, default: &str) -> Result<Value, String> {
-    let open = gl.get("/merge_requests", &[("source_branch", branch), ("state", "opened")])?;
+    let open = gl.get(
+        "/merge_requests",
+        &[("source_branch", branch), ("state", "opened")],
+    )?;
     if let Some(mr) = open.as_array().and_then(|a| a.first()) {
         println!("MR !{} {}", mr["iid"], mr["web_url"].as_str().unwrap_or(""));
         return Ok(mr.clone());
@@ -160,15 +190,29 @@ fn ensure_mr(gl: &mut Gitlab, branch: &str, default: &str) -> Result<Value, Stri
         "title": title,
         "description": description,
     });
-    let mr: Value = gl.call("POST", "/merge_requests", &[], Some(&body))?.into_json().map_err(|e| e.to_string())?;
-    println!("Created MR !{} {}", mr["iid"], mr["web_url"].as_str().unwrap_or(""));
+    let mr: Value = gl
+        .call("POST", "/merge_requests", &[], Some(&body))?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Created MR !{} {}",
+        mr["iid"],
+        mr["web_url"].as_str().unwrap_or("")
+    );
     Ok(mr)
 }
 
 fn git(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
     if !out.status.success() {
-        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -180,7 +224,11 @@ fn parse_remote(url: &str) -> Option<(String, String)> {
         Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/')?;
             let host = authority.rsplit('@').next()?;
-            let host = if scheme.starts_with("http") { host } else { host.split(':').next()? };
+            let host = if scheme.starts_with("http") {
+                host
+            } else {
+                host.split(':').next()?
+            };
             (host, path)
         }
         None => {
@@ -216,7 +264,10 @@ fn sync(branch: &str) -> Result<(), String> {
 }
 
 fn finished(status: &str) -> bool {
-    matches!(status, "success" | "failed" | "canceled" | "skipped" | "manual")
+    matches!(
+        status,
+        "success" | "failed" | "canceled" | "skipped" | "manual"
+    )
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -233,7 +284,10 @@ fn strip_ansi(text: &str) -> String {
             out.push(c);
         }
     }
-    out.lines().map(|l| l.rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+    out.lines()
+        .map(|l| l.rsplit('\r').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn pipelines_for(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, String> {
@@ -270,18 +324,34 @@ fn wait_pipelines(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, S
             .collect::<Vec<_>>()
             .join(", ");
         if summary != last {
-            println!("Pipelines for {}: {}", &sha[..8], if summary.is_empty() { "none yet" } else { &summary });
+            println!(
+                "Pipelines for {}: {}",
+                &sha[..8],
+                if summary.is_empty() {
+                    "none yet"
+                } else {
+                    &summary
+                }
+            );
             last = summary;
         }
         if pipelines.is_empty() && polls >= grace {
             println!("No pipeline appeared for {sha} after {}s", grace * 5);
             return Ok(pipelines);
         }
-        if !pipelines.is_empty() && pipelines.iter().all(|p| finished(p["status"].as_str().unwrap_or(""))) {
+        if !pipelines.is_empty()
+            && pipelines
+                .iter()
+                .all(|p| finished(p["status"].as_str().unwrap_or("")))
+        {
             return Ok(pipelines);
         }
         polls += 1;
-        thread::sleep(Duration::from_secs(if pipelines.is_empty() { 5 } else { 15 }));
+        thread::sleep(Duration::from_secs(if pipelines.is_empty() {
+            5
+        } else {
+            15
+        }));
     }
 }
 
@@ -297,14 +367,21 @@ fn report_pipeline(gl: &mut Gitlab, p: &Value) -> Result<(), String> {
         return Ok(());
     }
     for job in gl.get_all(&format!("/pipelines/{id}/jobs"), &[("scope[]", "failed")])? {
-        let allowed = if job["allow_failure"] == true { " (allowed to fail)" } else { "" };
+        let allowed = if job["allow_failure"] == true {
+            " (allowed to fail)"
+        } else {
+            ""
+        };
         println!(
             "--- FAILED job {} [stage {}]{allowed} {}",
             job["name"].as_str().unwrap_or("?"),
             job["stage"].as_str().unwrap_or("?"),
             job["web_url"].as_str().unwrap_or("")
         );
-        let trace = gl.call("GET", &format!("/jobs/{}/trace", job["id"]), &[], None)?.into_string().unwrap_or_default();
+        let trace = gl
+            .call("GET", &format!("/jobs/{}/trace", job["id"]), &[], None)?
+            .into_string()
+            .unwrap_or_default();
         let trace = strip_ansi(&trace);
         let lines: Vec<&str> = trace.lines().collect();
         for line in &lines[lines.len().saturating_sub(40)..] {
@@ -317,10 +394,18 @@ fn report_pipeline(gl: &mut Gitlab, p: &Value) -> Result<(), String> {
 fn report_discussions(gl: &mut Gitlab, iid: &str) -> Result<usize, String> {
     let mut open = 0;
     for d in gl.get_all(&format!("/merge_requests/{iid}/discussions"), &[])? {
-        let notes: Vec<&Value> = d["notes"].as_array().map(|n| n.iter().filter(|n| n["system"] != true).collect()).unwrap_or_default();
+        let notes: Vec<&Value> = d["notes"]
+            .as_array()
+            .map(|n| n.iter().filter(|n| n["system"] != true).collect())
+            .unwrap_or_default();
         let Some(first) = notes.first() else { continue };
         let resolvable = notes.iter().any(|n| n["resolvable"] == true);
-        if resolvable && notes.iter().filter(|n| n["resolvable"] == true).all(|n| n["resolved"] == true) {
+        if resolvable
+            && notes
+                .iter()
+                .filter(|n| n["resolvable"] == true)
+                .all(|n| n["resolved"] == true)
+        {
             continue;
         }
         open += 1;
@@ -330,9 +415,16 @@ fn report_discussions(gl: &mut Gitlab, iid: &str) -> Result<usize, String> {
             (Some(path), None) => format!(" {path}"),
             _ => String::new(),
         };
-        println!("\n=== {} thread{loc}", if resolvable { "Unresolved" } else { "Comment" });
+        println!(
+            "\n=== {} thread{loc}",
+            if resolvable { "Unresolved" } else { "Comment" }
+        );
         for n in notes {
-            println!("--- @{} {}", n["author"]["username"].as_str().unwrap_or("?"), n["created_at"].as_str().unwrap_or(""));
+            println!(
+                "--- @{} {}",
+                n["author"]["username"].as_str().unwrap_or("?"),
+                n["created_at"].as_str().unwrap_or("")
+            );
             println!("{}", n["body"].as_str().unwrap_or(""));
         }
     }
@@ -340,16 +432,27 @@ fn report_discussions(gl: &mut Gitlab, iid: &str) -> Result<usize, String> {
 }
 
 fn run() -> Result<i32, String> {
-    let branch = git(&["symbolic-ref", "--short", "HEAD"]).map_err(|_| "not on a branch (detached HEAD)")?;
+    let branch =
+        git(&["symbolic-ref", "--short", "HEAD"]).map_err(|_| "not on a branch (detached HEAD)")?;
     let url = git(&["remote", "get-url", REMOTE])?;
     let (host, project) = parse_remote(&url).ok_or(format!("cannot parse remote url {url}"))?;
     let token = token_for(&host)?;
-    let mut gl = Gitlab { api: glab_host(&host)?.0, host, token, project };
+    let mut gl = Gitlab {
+        api: glab_host(&host)?.0,
+        host,
+        token,
+        project,
+    };
     let project = gl.get("", &[])?;
     gl.project = project["id"].to_string();
-    let default = project["default_branch"].as_str().unwrap_or("main").to_string();
+    let default = project["default_branch"]
+        .as_str()
+        .unwrap_or("main")
+        .to_string();
     if branch == default {
-        return Err(format!("{branch} is the default branch; switch to a feature branch"));
+        return Err(format!(
+            "{branch} is the default branch; switch to a feature branch"
+        ));
     }
     sync(&branch)?;
     let mr = ensure_mr(&mut gl, &branch, &default)?;
@@ -360,7 +463,10 @@ fn run() -> Result<i32, String> {
         report_pipeline(&mut gl, p)?;
     }
     let threads = report_discussions(&mut gl, &iid)?;
-    let failed = pipelines.iter().filter(|p| matches!(p["status"].as_str(), Some("failed" | "canceled"))).count();
+    let failed = pipelines
+        .iter()
+        .filter(|p| matches!(p["status"].as_str(), Some("failed" | "canceled")))
+        .count();
     println!(
         "\nRESULT: {} pipeline(s), {failed} failed/canceled, {threads} open MR thread(s) {}",
         pipelines.len(),
@@ -371,7 +477,7 @@ fn run() -> Result<i32, String> {
 
 const CLAUDE_MD_HEADING: &str = "## Pushing and merge requests (crusync)";
 
-const CLAUDE_MD_TEXT: &str = "Never run `git push`, and never create or update merge requests with glab or the API.
+const CLAUDE_MD_TEXT: &str = "Never run `git push` to synchronize MR,
 Commit your work, then run `crusync`. It rebases the branch onto its remote, pushes, creates the
 MR if there is none, waits for every pipeline on the pushed commit, and prints failed jobs with
 their log tails and every open MR thread, bot comments included.
@@ -397,8 +503,20 @@ fn install_claude_md(path: Option<String>) -> Result<i32, String> {
         println!("{} already has the crusync instructions", path.display());
         return Ok(0);
     }
-    let sep = if existing.is_empty() { "" } else if existing.ends_with("\n\n") { "" } else if existing.ends_with('\n') { "\n" } else { "\n\n" };
-    fs::write(&path, format!("{existing}{sep}{CLAUDE_MD_HEADING}\n\n{CLAUDE_MD_TEXT}")).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sep = if existing.is_empty() {
+        ""
+    } else if existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    fs::write(
+        &path,
+        format!("{existing}{sep}{CLAUDE_MD_HEADING}\n\n{CLAUDE_MD_TEXT}"),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     println!("Added crusync instructions to {}", path.display());
     Ok(0)
 }
@@ -441,16 +559,31 @@ mod tests {
 
     #[test]
     fn ansi() {
-        assert_eq!(strip_ansi("\x1b[0Ksection_start:1:x\r\x1b[0K\x1b[32;1mok\x1b[0;m\nb"), "ok\nb");
+        assert_eq!(
+            strip_ansi("\x1b[0Ksection_start:1:x\r\x1b[0K\x1b[32;1mok\x1b[0;m\nb"),
+            "ok\nb"
+        );
     }
 
     #[test]
     fn remotes() {
         let p = |u| parse_remote(u).map(|(h, p)| format!("{h} {p}"));
-        assert_eq!(p("git@gitlab.com:a/b/c.git").as_deref(), Some("gitlab.com a/b/c"));
-        assert_eq!(p("ssh://git@gitlab.x.io:2222/a/b.git").as_deref(), Some("gitlab.x.io a/b"));
-        assert_eq!(p("https://gitlab.com/a/b/c").as_deref(), Some("gitlab.com a/b/c"));
-        assert_eq!(p("https://oauth2:tok@gl.local:8443/g/p.git/").as_deref(), Some("gl.local:8443 g/p"));
+        assert_eq!(
+            p("git@gitlab.com:a/b/c.git").as_deref(),
+            Some("gitlab.com a/b/c")
+        );
+        assert_eq!(
+            p("ssh://git@gitlab.x.io:2222/a/b.git").as_deref(),
+            Some("gitlab.x.io a/b")
+        );
+        assert_eq!(
+            p("https://gitlab.com/a/b/c").as_deref(),
+            Some("gitlab.com a/b/c")
+        );
+        assert_eq!(
+            p("https://oauth2:tok@gl.local:8443/g/p.git/").as_deref(),
+            Some("gl.local:8443 g/p")
+        );
         assert_eq!(p("nonsense"), None);
     }
 }
