@@ -54,10 +54,24 @@ fn token_for(host: &str) -> Result<String, String> {
     if let Some(t) = glab_host(host)?.1 {
         return Ok(t);
     }
+    let install = if Command::new("glab").arg("--version").output().is_ok() {
+        ""
+    } else {
+        "  1. Install glab: `brew install glab` (other platforms: https://gitlab.com/gitlab-org/cli#installation)\n"
+    };
+    let help = format!(
+        "No GitLab token found for {host}.\n\
+         To create one with glab:\n\
+         {install}  {}. Run `glab auth login --hostname {host}` and log in through the browser\n\
+         Or create a personal access token with the `api` scope at https://{host}/-/user_settings/personal_access_tokens\n\
+         and export it as GITLAB_TOKEN.",
+        if install.is_empty() { 1 } else { 2 }
+    );
     if !std::io::stdin().is_terminal() {
-        return Err(format!("no token for {host}: run `glab auth login --hostname {host}` or set GITLAB_TOKEN"));
+        return Err(help);
     }
-    rpassword::prompt_password(format!("GitLab token for {host}: "))
+    eprintln!("{help}\n");
+    rpassword::prompt_password(format!("Or paste a GitLab token for {host} now: "))
         .map_err(|e| e.to_string())
         .map(|t| t.trim().to_string())
 }
