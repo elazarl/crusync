@@ -294,7 +294,10 @@ fn pipelines_for(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, St
     let mut pipelines = gl.get_all("/pipelines", &[("sha", sha)])?;
     let mr = gl.get(&format!("/merge_requests/{iid}"), &[])?;
     let head = &mr["head_pipeline"];
-    if mr["sha"] == sha && head.is_object() && !pipelines.iter().any(|p| p["id"] == head["id"]) {
+    if head.is_object()
+        && !pipelines.iter().any(|p| p["id"] == head["id"])
+        && runs_on(gl, head, sha)?
+    {
         pipelines.push(head.clone());
     }
     let mut i = 0;
@@ -310,6 +313,20 @@ fn pipelines_for(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, St
         i += 1;
     }
     Ok(pipelines)
+}
+
+// mr.head_pipeline lags a push, and a merged-results pipeline runs on a merge commit with HEAD as a parent.
+fn runs_on(gl: &mut Gitlab, pipeline: &Value, sha: &str) -> Result<bool, String> {
+    let Some(p_sha) = pipeline["sha"].as_str() else {
+        return Ok(false);
+    };
+    if p_sha == sha {
+        return Ok(true);
+    }
+    let commit = gl.get(&format!("/repository/commits/{p_sha}"), &[])?;
+    Ok(commit["parent_ids"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == sha)))
 }
 
 fn wait_pipelines(gl: &mut Gitlab, iid: &str, sha: &str) -> Result<Vec<Value>, String> {
