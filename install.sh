@@ -7,8 +7,8 @@ install_crusync() {
         exit 1
     fi
 
-    version=v0.1.0
-    sha256=da2337db2a9c2399b63bc037104aaf465a74aa0555a58ec1624d22b4eea339df
+    version=v0.1.1
+    sha256=079f931a13cad07d302eea374614972aaa463d2bbc261aaecc6757bdb7d05677
     dir="$HOME/.local/bin"
     mkdir -p "$dir"
     tmp=$(mktemp -d "$dir/.crusync.XXXXXXXX")

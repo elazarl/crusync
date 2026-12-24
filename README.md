@@ -7,7 +7,7 @@ Run `crusync` on a GitLab feature branch to push your commits, open a merge requ
 For Apple Silicon and Intel Macs with Git installed, run this in Terminal.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/elazarl/crusync/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/elazarl/crusync/v0.1.1/install.sh | sh
 ```
 
 The [installer](install.sh) checks the universal binary's SHA-256 digest and installs it in `~/.local/bin` without sudo. If that directory is missing from your PATH, add this line to `~/.zshrc` and run it in your current shell.
